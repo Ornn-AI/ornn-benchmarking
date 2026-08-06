@@ -25,9 +25,29 @@ REQUIRED_TESTS: tuple[str, ...] = (
     "d2d_bidir",
 )
 
-#: Mapping from short names to nvbandwidth test names
+#: Mapping from short names to nvbandwidth test names.
+#:
+#: nvbandwidth distinguishes local-memory copies from peer-to-peer copies, and
+#: names them accordingly (NVIDIA/nvbandwidth v0.8, testcase.h):
+#:
+#:   device_local_copy              "between device buffers local to the GPU"
+#:   device_to_device_memcpy_*      "between each pair of accessible peers"
+#:
+#: The two measure different hardware paths — local HBM versus the peer
+#: interconnect — so a local-copy entry must name the local-copy test.
+#: Every short name maps to a distinct nvbandwidth test; a collision means one
+#: of them is mislabelled.
+#:
+#: `device_local_copy_sm` is left pointing at a peer test deliberately. v0.8 —
+#: the tag `ornn-bench-infra/toolchain.env` pins and `provision.sh` enforces —
+#: registers exactly one local-copy testcase (`nvbandwidth.cpp:100`), with no
+#: SM variant; `device_local_copy_sm` first exists in v0.10. Naming it here
+#: would make nvbandwidth throw "Testcase <name> not found!" on the pinned
+#: toolchain, which it records as an ERROR testcase while still exiting 0.
+#: The short name is a misnomer until the pin moves, and nothing scores it —
+#: `BW_COMPONENT_SOURCE` reads `device_local_copy` only.
 NVBW_TEST_MAP: dict[str, str] = {
-    "device_local_copy": "device_to_device_memcpy_read_ce",
+    "device_local_copy": "device_local_copy",
     "device_local_copy_sm": "device_to_device_memcpy_read_sm",
     "h2d": "host_to_device_memcpy_ce",
     "d2h": "device_to_host_memcpy_ce",
