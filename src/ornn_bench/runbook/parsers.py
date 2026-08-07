@@ -3,6 +3,16 @@
 Provides deterministic parsers for mamf-finder, nvbandwidth, and nccl-tests
 output formats. Each parser returns structured dicts suitable for inclusion
 in the benchmark report.
+
+A tool can exit successfully and still emit output a parser recognises nothing
+in, which leaves the summary statistics at their ``0.0`` defaults — a value
+scoring cannot distinguish from a real measurement of zero.  Each parser
+therefore sets an explicit ``error`` when the figure scoring consumes could not
+be extracted, which the scoring layer already treats as a missing metric.
+
+The gate is the consumed figure specifically, not the surrounding detail: a run
+can lose its per-measurement rows and still report a usable summary, and
+rejecting it would discard a good measurement.
 """
 
 from __future__ import annotations
@@ -96,16 +106,29 @@ def parse_nvbandwidth_json(raw: str) -> dict[str, Any]:
 
     Returns
     -------
-    dict with keys: testname, bandwidth_matrix, sum, min, max
+    dict with keys: testname, bandwidth_matrix, sum, min, max.  ``max`` is the
+    figure scoring reads, so its absence sets an ``error`` rather than leaving
+    the ``0.0`` default to be scored as a measurement.
+
+    Real ``nvbandwidth -j`` output nests results under
+    ``nvbandwidth.testcases[]`` rather than these top-level keys — a
+    pre-existing mismatch this parser does not resolve — so genuine tool
+    output currently takes the ``error`` path.
     """
     data = json.loads(raw)
-    return {
+
+    result: dict[str, Any] = {
         "testname": data.get("testname", ""),
         "bandwidth_matrix": data.get("bandwidth_matrix", []),
         "sum": float(data.get("sum", 0.0)),
         "min": float(data.get("min", 0.0)),
         "max": float(data.get("max", 0.0)),
     }
+    if "max" not in data:
+        result["error"] = (
+            "nvbandwidth reported no peak bandwidth: no 'max' in the output"
+        )
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -145,7 +168,15 @@ def parse_nccl_output(raw: str) -> dict[str, Any]:
 
     Returns
     -------
-    dict with keys: gpu_count, devices, results (list), avg_bus_bandwidth, max_busbw
+    dict with keys: gpu_count, devices, results (list), avg_bus_bandwidth,
+    max_busbw.  ``avg_bus_bandwidth`` is the figure scoring reads, so a missing
+    ``# Avg bus bandwidth`` line sets an ``error`` rather than leaving the
+    ``0.0`` default to be scored as a measurement.
+
+    Losing the per-size rows is not itself an error: nccl-tests prints ``N/A``
+    in the ``#wrong`` columns when correctness checking is off (``-c 0``), which
+    no data row matches, yet the average still parses.  Rejecting that run would
+    discard a good measurement.
     """
     result: dict[str, Any] = {
         "gpu_count": 0,
@@ -156,6 +187,7 @@ def parse_nccl_output(raw: str) -> dict[str, Any]:
     }
 
     max_busbw = 0.0
+    reported_avg = False
 
     for line in raw.splitlines():
         gpu_count_match = _NCCL_GPU_COUNT_RE.search(line)
@@ -211,8 +243,14 @@ def parse_nccl_output(raw: str) -> dict[str, Any]:
         avg_match = _NCCL_AVG_BW_RE.search(line)
         if avg_match:
             result["avg_bus_bandwidth"] = float(avg_match.group(1))
+            reported_avg = True
 
     result["max_busbw"] = max_busbw
+    if not reported_avg:
+        result["error"] = (
+            "nccl-tests reported no average bus bandwidth: "
+            "no '# Avg bus bandwidth' line in the output"
+        )
     return result
 
 
