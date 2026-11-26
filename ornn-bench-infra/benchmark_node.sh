@@ -692,7 +692,8 @@ manifest = payload.get("manifest")
 
 if not isinstance(scores, dict) or not scores:
     raise SystemExit(f"report missing populated scores: {report_path}")
-for key in ("ornn_i", "ornn_t", "status", "components"):
+# Keys must match ornn_bench.models.ScoreResult as serialized by `ornn-bench run`.
+for key in ("ornn_i", "ornn_t", "score_status", "components"):
     if key not in scores:
         raise SystemExit(f"report scores missing '{key}': {report_path}")
 if not isinstance(manifest, dict) or not manifest:
