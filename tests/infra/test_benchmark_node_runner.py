@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import stat
 import subprocess
@@ -7,6 +8,12 @@ import sys
 import textwrap
 from dataclasses import dataclass
 from pathlib import Path
+from unittest.mock import patch
+
+from tests.cli.test_run_orchestration import _make_scored_runners
+from typer.testing import CliRunner
+
+from ornn_bench.cli import app
 
 ROOT = Path(__file__).resolve().parents[2]
 BENCHMARK_NODE_SCRIPT = ROOT / "ornn-bench-infra" / "benchmark_node.sh"
@@ -58,6 +65,38 @@ def _collect_file_texts(root: Path) -> str:
         path.read_text(encoding="utf-8", errors="ignore")
         for path in sorted(root.rglob("*"))
         if path.is_file()
+    )
+
+
+def _real_cli_report_json(tmp_path: Path) -> str:
+    """Return the JSON report written by the real ``ornn-bench run`` command.
+
+    GPU detection and section runners are patched with the scored fixtures used
+    by the CLI tests; report construction, scoring and serialization are the
+    production code paths (``cli.run`` -> ``BenchmarkReport.model_dump_json``).
+    """
+    output_path = tmp_path / "real-cli-report.json"
+    with (
+        patch("ornn_bench.cli.check_gpu_available", return_value=(True, "Found 2 GPUs")),
+        patch("ornn_bench.cli.build_section_runners", return_value=_make_scored_runners()),
+    ):
+        result = CliRunner().invoke(app, ["run", "--output", str(output_path)])
+    assert result.exit_code == 0, result.output
+    return output_path.read_text(encoding="utf-8")
+
+
+def _verify_report_payload(report_path: Path) -> subprocess.CompletedProcess[str]:
+    """Run the real ``verify_report_payload`` function from benchmark_node.sh."""
+    script = BENCHMARK_NODE_SCRIPT.read_text(encoding="utf-8")
+    start = script.index("verify_report_payload() {")
+    end = script.index("\n}\n", start) + len("\n}\n")
+    function_source = script[start:end]
+    return subprocess.run(
+        ["bash", "-c", f'{function_source}\nverify_report_payload "$1"', "_", str(report_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+        env={**os.environ, "ORNN_BENCH_PYTHON": sys.executable},
     )
 
 
@@ -191,7 +230,9 @@ def _create_stub_environment(
 
             printf '%s|upload=%s\n' "${output_path}" "${upload_enabled}" >> "${STUB_INVOCATION_LOG}"
 
-            report_payload='{"scores":{"ornn_i":95.0,"ornn_t":94.0,"status":"complete","components":{"bw":1.0,"fp8":1.0,"bf16":1.0,"ar":1.0}},"manifest":{"artifacts":["stub"]}}'
+            # Emit a report produced by the real `ornn-bench run` command so the
+            # campaign verifier is exercised against the CLI's actual schema.
+            report_payload="$(cat "${STUB_REPORT_TEMPLATE}")"
             if [[ "${STUB_DEFAULT_OUTPUT:-0}" == "1" ]]; then
               default_path="$(pwd)/ornn_report_stub_$(basename "${output_path}")"
               printf '%s\n' "${report_payload}" > "${default_path}"
@@ -331,9 +372,13 @@ def _create_stub_environment(
         encoding="utf-8",
     )
 
+    report_template = tools_root / "real_cli_report.json"
+    report_template.write_text(_real_cli_report_json(tmp_path), encoding="utf-8")
+
     env = os.environ.copy()
     env.update(
         {
+            "STUB_REPORT_TEMPLATE": str(report_template),
             "PATH": f"{stub_bin}:{env.get('PATH', '')}",
             "ORNN_BENCH_RUNTIME_ENV": str(runtime_env),
             "ORNN_BENCH_OUTPUT_ROOT": str(output_root),
@@ -468,3 +513,32 @@ class TestBenchmarkNodeRunnerExecution:
         assert "nvidia-smi topo -m output:" in result.stderr
         assert "SYS" in result.stderr
         assert "topology appears PCIe-only or incomplete" in result.stderr
+
+
+class TestCampaignReportContract:
+    """benchmark_node.sh must accept reports in the CLI's real schema."""
+
+    def test_accepts_report_written_by_real_cli(self, tmp_path: Path) -> None:
+        report_path = tmp_path / "run-01.json"
+        report_path.write_text(_real_cli_report_json(tmp_path), encoding="utf-8")
+
+        result = _verify_report_payload(report_path)
+
+        assert result.returncode == 0, result.stderr
+
+    def test_real_cli_report_carries_score_status_not_status(self, tmp_path: Path) -> None:
+        scores = json.loads(_real_cli_report_json(tmp_path))["scores"]
+
+        assert scores["score_status"] == "valid"
+        assert "status" not in scores
+
+    def test_rejects_report_missing_score_status(self, tmp_path: Path) -> None:
+        payload = json.loads(_real_cli_report_json(tmp_path))
+        del payload["scores"]["score_status"]
+        report_path = tmp_path / "run-01.json"
+        report_path.write_text(json.dumps(payload), encoding="utf-8")
+
+        result = _verify_report_payload(report_path)
+
+        assert result.returncode != 0
+        assert "score_status" in result.stderr
